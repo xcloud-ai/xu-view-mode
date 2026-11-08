@@ -82,6 +82,8 @@ export default class XuViewMode extends Plugin {
   private _current = new WeakMap<WorkspaceLeaf, string>();
   /** 文件路径 → 元数据等待 Promise（多标签页共享同一个等待，避免重复挂事件） */
   private _metaWaits = new Map<string, Promise<void>>();
+  /** 1.15 新标签页打开时的视图状态复验定时器（标签页 → timer） */
+  private _retryTimers = new Map<WorkspaceLeaf, number>();
 
   t(key: string): string {
     const dict = I18N[this.settings?.language] || I18N.zh;
@@ -105,6 +107,11 @@ export default class XuViewMode extends Plugin {
     });
 
     this.addSettingTab(new XuViewModeSettingTab(this.app, this));
+  }
+
+  onunload(): void {
+    for (const timer of this._retryTimers.values()) window.clearTimeout(timer);
+    this._retryTimers.clear();
   }
 
   async loadSettings(): Promise<void> {
@@ -238,7 +245,32 @@ export default class XuViewMode extends Plugin {
       };
       await leaf.setViewState(viewState);
       this._current.set(leaf, file.path);
+      // 1.15 起新标签页首次打开存在视图状态竞态：框架自身的 setViewState
+      // 会在插件之后落地并把 mode 覆盖回默认值。仅在落地后确认不一致时复验一次。
+      if (leaf.view.file?.path === file.path && leaf.view.getMode() !== target) {
+        this.scheduleModeVerify(leaf, file, target);
+      }
     }
+  }
+
+  /** 延迟复验最终模式；仍不一致才重放一次，避免与框架的初始视图状态互踩。 */
+  private scheduleModeVerify(leaf: MdLeaf, file: TFile, target: TargetMode): void {
+    const prev = this._retryTimers.get(leaf);
+    if (prev) window.clearTimeout(prev);
+    const timer = window.setTimeout(() => {
+      this._retryTimers.delete(leaf);
+      const view = leaf.view;
+      if (!view || view.file?.path !== file.path) return;
+      if (view.getMode() === target) return;
+      const viewState = leaf.getViewState();
+      viewState.state = {
+        ...(viewState.state as Record<string, unknown>),
+        mode: target,
+        source: false,
+      };
+      void leaf.setViewState(viewState);
+    }, 250);
+    this._retryTimers.set(leaf, timer);
   }
 }
 
