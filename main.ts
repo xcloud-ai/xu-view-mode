@@ -84,6 +84,8 @@ export default class XuViewMode extends Plugin {
   private _metaWaits = new Map<string, Promise<void>>();
   /** 1.15 新标签页打开时的视图状态复验定时器（标签页 → timer） */
   private _retryTimers = new Map<WorkspaceLeaf, number>();
+  /** 元数据等待超时后待重试的文件路径（避免多标签页重复挂事件） */
+  private _metaRetries = new Set<string>();
 
   t(key: string): string {
     const dict = I18N[this.settings?.language] || I18N.zh;
@@ -101,9 +103,18 @@ export default class XuViewMode extends Plugin {
           if (f) this.handleFileOpen(f);
         })
       );
-      // 布局就绪后 file-open 不再为已打开文件触发，对当前活动文件补一次
-      const active = this.app.workspace.getActiveFile();
-      if (active) this.handleFileOpen(active);
+      // 布局就绪后 file-open 不再为已打开文件触发：
+      // 枚举所有 markdown 标签页（按文件路径去重）逐个补一次，
+      // 否则分栏里的非活动标签页不会按 frontmatter 纠正。
+      const handled = new Set<string>();
+      for (const leaf of this.app.workspace.getLeavesOfType("markdown")) {
+        if (!isMdLeaf(leaf)) continue;
+        const f = leaf.view.file;
+        if (f && !handled.has(f.path)) {
+          handled.add(f.path);
+          void this.handleFileOpen(f);
+        }
+      }
     });
 
     this.addSettingTab(new XuViewModeSettingTab(this.app, this));
@@ -164,6 +175,34 @@ export default class XuViewMode extends Plugin {
     return p;
   }
 
+  /**
+   * 元数据等待超时后的兜底：监听该文件的 changed / resolved 事件，
+   * 一旦元数据就绪就重跑 handleFileOpen；同一文件只注册一次。
+   */
+  private retryWhenMetadataReady(file: TFile): void {
+    if (this._metaRetries.has(file.path)) return;
+    this._metaRetries.add(file.path);
+
+    const cleanup = () => {
+      this._metaRetries.delete(file.path);
+      this.app.metadataCache.offref(changedRef);
+      this.app.metadataCache.offref(resolvedRef);
+    };
+    const changedRef = this.app.metadataCache.on("changed", (f) => {
+      if (f.path !== file.path) return;
+      cleanup();
+      if (this.isMetadataReady(file)) void this.handleFileOpen(file);
+      else this.retryWhenMetadataReady(file);
+    });
+    const resolvedRef = this.app.metadataCache.on("resolved", () => {
+      if (!this.isMetadataReady(file)) return;
+      cleanup();
+      void this.handleFileOpen(file);
+    });
+    this.registerEvent(changedRef);
+    this.registerEvent(resolvedRef);
+  }
+
   /** 把 frontmatter 原始值归一化为视图模式；无法识别返回 null */
   private normalizeMode(raw: unknown): TargetMode | null {
     const v = String(raw ?? "").trim().toLowerCase();
@@ -214,6 +253,13 @@ export default class XuViewMode extends Plugin {
     // 元数据尚未解析：等待，绝不在此刻提前套用全局默认
     // （否则默认阅读会先切换并登记，随后解析出的 open-mode: edit 被跳过）
     if (!this.isMetadataReady(file)) await this.whenMetadataReady(file);
+
+    // 等待超时仍无元数据：直接放弃本次，不套默认、不登记，
+    // 交给后续 metadataCache changed / resolved 事件重试（避免错误模式被记住）
+    if (!this.isMetadataReady(file)) {
+      this.retryWhenMetadataReady(file);
+      return;
+    }
 
     // 等待期间标签页可能已关闭：复验后逐个处理
     leaves = leaves.filter((l) => l.view && isMdLeaf(l));
